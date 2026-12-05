@@ -8,12 +8,151 @@ import os
 import sys
 import json
 import math
+import re
 
 import numpy as np
 import ifcopenshell
 from ifcopenshell.api import run as ifc_run
 
 DEFAULT_PROJECT_NAME = "InfraGrid3D Project"
+DEFAULT_IFC_SCHEMA = "IFC4"
+SUPPORTED_IFC_SCHEMAS = ("IFC4", "IFC4X3_ADD2")
+
+
+def normalize_ifc_schema(schema):
+    """Normalize requested IFC schema string. Defaults to IFC4 for full backwards compatibility."""
+    if not schema:
+        return DEFAULT_IFC_SCHEMA
+    raw = str(schema).strip().upper().replace("-", "_").replace(" ", "_")
+    if raw in ("IFC4X3", "IFC4X3_ADD2", "IFC4_3", "IFC4.3"):
+        return "IFC4X3_ADD2"
+    if raw == "IFC4":
+        return "IFC4"
+    log(f"[EXPORT] ⚠️ Unknown ifcSchema '{schema}', defaulting to '{DEFAULT_IFC_SCHEMA}'")
+    return DEFAULT_IFC_SCHEMA
+
+
+def _is_ifc4x3(ifc_file):
+    """Return True when the active IFC file targets an IFC4X3 schema."""
+    schema = getattr(ifc_file, "schema", "") or ""
+    return str(schema).upper().startswith("IFC4X3")
+
+
+class _SpatialContainers:
+    """Resolve discipline-appropriate spatial containers for IFC4 and IFC4X3_ADD2.
+
+    Under IFC4 every discipline routes to the single IfcBuildingStorey ("Ground")
+    for 100% backwards compatibility. Under IFC4X3_ADD2 civil infrastructure
+    containers (IfcRoad, IfcBridge, IfcFacility) are created on demand under
+    IfcSite only when elements of that discipline are exported, while terrain and
+    ground-model items attach directly to IfcSite.
+    """
+
+    def __init__(self, ifc_file, site, building_storey):
+        self.ifc_file = ifc_file
+        self.site = site
+        self.building_storey = building_storey
+        self.is_4x3 = _is_ifc4x3(ifc_file)
+        self._road = None
+        self._bridge = None
+        self._facility = None
+
+    def _attach_under_site(self, container):
+        ifc_run(
+            "aggregate.assign_object",
+            file=self.ifc_file,
+            products=[container],
+            relating_object=self.site,
+        )
+        ifc_run(
+            "geometry.edit_object_placement",
+            file=self.ifc_file,
+            product=container,
+            matrix=np.eye(4),
+            is_si=True,
+        )
+        return container
+
+    def road(self):
+        if not self.is_4x3:
+            return self.building_storey
+        if self._road is None:
+            ent = ifc_run(
+                "root.create_entity",
+                file=self.ifc_file,
+                ifc_class="IfcRoad",
+                name="Road",
+                predefined_type="USERDEFINED",
+            )
+            ent.ObjectType = "Road"
+            self._road = self._attach_under_site(ent)
+        return self._road
+
+    def bridge(self):
+        if not self.is_4x3:
+            return self.building_storey
+        if self._bridge is None:
+            ent = ifc_run(
+                "root.create_entity",
+                file=self.ifc_file,
+                ifc_class="IfcBridge",
+                name="Bridge",
+                predefined_type="USERDEFINED",
+            )
+            ent.ObjectType = "Bridge"
+            self._bridge = self._attach_under_site(ent)
+        return self._bridge
+
+    def facility(self):
+        if not self.is_4x3:
+            return self.building_storey
+        if self._facility is None:
+            ent = ifc_run(
+                "root.create_entity",
+                file=self.ifc_file,
+                ifc_class="IfcFacility",
+                name="DrainageAndUtilities",
+            )
+            ent.ObjectType = "DrainageAndUtilities"
+            self._facility = self._attach_under_site(ent)
+        return self._facility
+
+    def building(self):
+        return self.building_storey
+
+    def site_container(self):
+        if not self.is_4x3:
+            return self.building_storey
+        return self.site
+
+    def for_site_mesh_element(self, element_type, components=None):
+        if not self.is_4x3:
+            return self.building_storey
+        et = str(element_type or "").lower()
+        comp_types = {str(c.get("type") or "").lower() for c in (components or []) if isinstance(c, dict)}
+        if (
+            et in ("terrain", "final-surface", "ground-model", "ground-model-stratum", "ground-model-borehole")
+            or comp_types.intersection({"terrain", "final-surface", "ground-model-stratum", "ground-model-borehole"})
+        ):
+            return self.site_container()
+        if et in (
+            "headwall",
+            "culvert",
+            "attenuation-tank",
+            "gulley-pot",
+            "drainage-unit",
+            "wavin-uic-chamber",
+            "electrical-utility",
+            "duct",
+            "cable-tray",
+            "traffic-signal",
+            "pipe-flow-arrow",
+            "pipe-gradient-stamp",
+            "pipe-flow-sticker",
+            "chamber-level-sticker",
+        ):
+            return self.facility()
+        return self.building()
 
 # Per-element tracing is ~12 lines per component. A large site is tens of
 # thousands of components, and every line goes through the host's log pipe,
@@ -205,6 +344,7 @@ def flush_container_assignments(ifc_file):
 BRIDGE_COMP_TYPES = (
     "bridge-deck",
     "bridge-abutment",
+    "bridge-backwall",
     "bridge-pier",
     "bridge-upstand",
     "bridge-railing",
@@ -303,6 +443,10 @@ def hex_to_rgb(hex_color):
         return None
 
 
+def _rgb_to_hex(rgb):
+    return "#" + "".join(f"{max(0, min(255, round(c * 255))):02x}" for c in rgb)
+
+
 def apply_color_to_element(ifc_file, element, color_hex):
     """
     Apply a color to an IFC element using surface style.
@@ -359,7 +503,11 @@ def _style_assignment_for(ifc_file, color_hex, rgb=None):
             "BOTH",  # Side (POSITIVE, NEGATIVE, BOTH)
             [rendering_style]  # Styles
         )
-        style_assignment = ifc_file.createIfcPresentationStyleAssignment([surface_style])
+        # IFC4X3 removed IfcPresentationStyleAssignment; IfcStyledItem.Styles takes IfcSurfaceStyle directly.
+        if _is_ifc4x3(ifc_file):
+            style_assignment = surface_style
+        else:
+            style_assignment = ifc_file.createIfcPresentationStyleAssignment([surface_style])
         _style_cache[cache_key] = style_assignment
     return style_assignment
 
@@ -596,10 +744,16 @@ def convert_direction_yup_to_ifc(direction):
     return [dx, dz, dy]
 
 
-def create_ifc_file(project_name=DEFAULT_PROJECT_NAME, project_coords=None, coordinate_mode="absolute"):
-    """Create a new IFC4 file with proper project hierarchy, units, and contexts."""
+def create_ifc_file(
+    project_name=DEFAULT_PROJECT_NAME,
+    project_coords=None,
+    coordinate_mode="absolute",
+    ifc_schema=DEFAULT_IFC_SCHEMA,
+):
+    """Create a new IFC4 or IFC4X3_ADD2 file with proper project hierarchy, units, and contexts."""
 
-    ifc_file = ifc_run("project.create_file", version="IFC4")
+    normalized_schema = normalize_ifc_schema(ifc_schema)
+    ifc_file = ifc_run("project.create_file", version=normalized_schema)
 
     project = ifc_run(
         "root.create_entity",
@@ -632,9 +786,17 @@ def create_ifc_file(project_name=DEFAULT_PROJECT_NAME, project_coords=None, coor
     ifc_run("aggregate.assign_object", file=ifc_file, products=[building], relating_object=site)
     ifc_run("aggregate.assign_object", file=ifc_file, products=[storey], relating_object=building)
 
-    # Storey placement at world origin for both coordinate modes
-    # Chambers will be placed with coordinates derived per mode (PlacementRelTo=None)
+    # Site and storey placements at world origin for both coordinate modes
+    # Elements will be placed with coordinates derived per mode
     storey_matrix = np.eye(4)  # Identity matrix = world origin
+    if _is_ifc4x3(ifc_file):
+        ifc_run(
+            "geometry.edit_object_placement",
+            file=ifc_file,
+            product=site,
+            matrix=storey_matrix,
+            is_si=True,
+        )
     storey_placement = ifc_run(
         "geometry.edit_object_placement",
         file=ifc_file,
@@ -642,7 +804,7 @@ def create_ifc_file(project_name=DEFAULT_PROJECT_NAME, project_coords=None, coor
         matrix=storey_matrix,
         is_si=True,
     )
-    log(f"[STOREY] Created storey placement at world origin")
+    log(f"[STOREY] Created storey placement at world origin (schema={normalized_schema})")
     log(f"[STOREY] storey.ObjectPlacement = {storey.ObjectPlacement}")
 
     if coordinate_mode == "project":
@@ -1627,6 +1789,8 @@ def add_chamber_to_ifc(
         [chamber],
         material
     )
+    # Viewers that read only geometry styles (Revit, Navisworks) need the colour on the body too.
+    apply_color_to_element(ifc_file, chamber, _rgb_to_hex(material_color))
     log(f"[CHAMBER]   ✓ Material: {chamber_material}")
     
     # ===== ADD PROPERTY SETS =====
@@ -1913,9 +2077,9 @@ def add_chamber_to_ifc(
             # ===== ADD LID MATERIAL =====
             lid_material_name = lid_config.get("material", "cast-iron")
             lid_material_colors = {
-                "cast-iron": (0.2, 0.2, 0.2),    # Dark grey
-                "concrete": (0.5, 0.5, 0.5),     # Medium grey
-                "composite": (0.3, 0.3, 0.3),   # Dark grey
+                "cast-iron": (0.2, 0.2, 0.2),        # #333333
+                "concrete": (0.533, 0.533, 0.533),   # #888888
+                "composite": (0.267, 0.267, 0.267),  # #444444
             }
             lid_color = lid_material_colors.get(lid_material_name, (0.2, 0.2, 0.2))
             
@@ -1946,6 +2110,7 @@ def add_chamber_to_ifc(
                 [lid_element],
                 lid_material
             )
+            apply_color_to_element(ifc_file, lid_element, _rgb_to_hex(lid_color))
             
             # ===== ADD LID PROPERTY SET =====
             lid_properties = []
@@ -2266,10 +2431,84 @@ def add_pipe_to_ifc(
             add_watermain_barrel_psets(ifc_file, pipe, watermain, diameter, total_length)
         except Exception as e:
             log(f"[PIPE]   ⚠️ WARNING: Could not apply watermain properties: {e}")
+
+    service = service_category_name(utility_type)
+    pipe.ObjectType = service
+    add_custom_property_set(ifc_file, pipe, "Pset_InfraGridService", {"ServiceCategory": service})
     
     log(f"[PIPE]   ✅ Pipe created successfully")
     
     return pipe
+
+
+def service_category_name(utility_type):
+    return str(utility_type or "").strip() or "Generic"
+
+
+def service_layer_name(service):
+    slug = re.sub(r"[^A-Za-z0-9]+", "-", service).strip("-").upper() or "SERVICE"
+    return f"IG-SERVICE-{slug}"
+
+
+_DISTRIBUTION_SYSTEM_TYPES = (
+    (r"storm|surface water|rain", "STORMWATER"),
+    (r"foul|sewer|sanitary|waste", "SEWAGE"),
+    (r"drain", "DRAINAGE"),
+    (r"gas", "GAS"),
+    (r"fire", "FIREPROTECTION"),
+    (r"hot water", "DOMESTICHOTWATER"),
+    (r"water", "WATERSUPPLY"),
+    (r"telecom|fibre|fiber|data|bt\b|openreach", "COMMUNICATION"),
+    (r"light", "LIGHTING"),
+    (r"electric|power|cable|hv\b|lv\b", "ELECTRICAL"),
+    (r"heat", "HEATING"),
+    (r"chilled", "CHILLEDWATER"),
+    (r"oil|fuel", "FUEL"),
+)
+
+
+def distribution_system_type(service):
+    lower = service.lower()
+    for pattern, enum in _DISTRIBUTION_SYSTEM_TYPES:
+        if re.search(pattern, lower):
+            return enum
+    return "USERDEFINED"
+
+
+def group_pipes_by_service(ifc_file, pipes_by_service):
+    """One IfcDistributionSystem and one presentation layer per service category.
+
+    Named categories the IFC enum has no word for (irrigation, district cooling…)
+    are USERDEFINED with the category as ObjectType, so viewers still list them
+    apart and CAD importers put each on its own layer.
+    """
+    for service, pipes in pipes_by_service.items():
+        if not pipes:
+            continue
+        predefined = distribution_system_type(service)
+        system = ifc_file.createIfcDistributionSystem(
+            ifcopenshell.guid.new(),
+            ifc_run("owner.create_owner_history", file=ifc_file),
+            service,
+            None,
+            service if predefined == "USERDEFINED" else None,
+            service,
+            predefined,
+        )
+        ifc_file.createIfcRelAssignsToGroup(
+            ifcopenshell.guid.new(), None, None, None, pipes, None, system
+        )
+        reps = [
+            rep
+            for pipe in pipes
+            if pipe.Representation
+            for rep in pipe.Representation.Representations
+        ]
+        if reps:
+            ifc_file.createIfcPresentationLayerAssignment(
+                service_layer_name(service), service, reps, None
+            )
+        log(f"[EXPORT] Service '{service}': {len(pipes)} pipe(s) -> {predefined} system, layer {service_layer_name(service)}")
 
 
 def add_watermain_barrel_psets(ifc_file, pipe, watermain, outer_diameter_m, total_length_m):
@@ -2308,6 +2547,7 @@ def add_watermain_barrel_psets(ifc_file, pipe, watermain, outer_diameter_m, tota
         "BendPolicy": watermain.get("bendPolicy"),
         "Cover": watermain.get("coverMm"),
         "RouteReference": watermain.get("routeReference"),
+        "Service": watermain.get("service"),
     })
     log(f"[PIPE]   ✅ Watermain psets applied ({reference})")
 
@@ -2376,10 +2616,15 @@ def add_watermain_fitting_to_ifc(
             )
             ifc_vertices.append((local_x, local_z, local_y))  # Y-up -> Z-up
         coord_list = ifc_file.createIfcCartesianPointList3D(ifc_vertices)
-        triangles = [
-            (indices[i] + 1, indices[i + 1] + 1, indices[i + 2] + 1)
-            for i in range(0, len(indices) - 2, 3)
-        ]
+        v_count = len(ifc_vertices)
+        triangles = []
+        for i in range(0, len(indices) - 2, 3):
+            a, b, c = int(indices[i]), int(indices[i + 1]), int(indices[i + 2])
+            if 0 <= a < v_count and 0 <= b < v_count and 0 <= c < v_count and a != b and b != c and a != c:
+                # Flip (a, c, b) to restore outward normals after Y-up -> Z-up reflection (det = -1)
+                triangles.append((a + 1, c + 1, b + 1))
+        if not triangles:
+            continue
         face_set = ifc_file.createIfcTriangulatedFaceSet(coord_list, None, True, triangles, None)
         items.append(face_set)
         styled.append((face_set, component.get("color"), component.get("partName")))
@@ -2444,17 +2689,26 @@ def add_watermain_fitting_to_ifc(
                 continue
             pset_values[str(key)[:1].upper() + str(key)[1:]] = value
         add_custom_property_set(ifc_file, element, "Pset_InfraGridWatermainFitting", pset_values)
-        if kind in ("gate-valve", "butterfly-valve", "prv", "air-valve-single", "air-valve-double", "washout"):
+        fitting_status = ifc_design_status(fitting)
+        if kind in (
+            "gate-valve",
+            "butterfly-valve",
+            "non-return-valve",
+            "prv",
+            "air-valve-single",
+            "air-valve-double",
+            "washout",
+        ):
             add_custom_property_set(ifc_file, element, "Pset_ValveTypeCommon", {
                 "Reference": fitting.get("standardRef") or description,
-                "Status": "NEW",
+                "Status": fitting_status,
                 "Size": float(fitting.get("dn") or 0) / 1000.0 or None,
                 "WorkingPressure": _pressure_class_pa(fitting),
             })
         elif ifc_class == "IfcPipeFitting":
             add_custom_property_set(ifc_file, element, "Pset_PipeFittingTypeCommon", {
                 "Reference": fitting.get("standardRef") or description,
-                "Status": "NEW",
+                "Status": fitting_status,
                 "PressureClass": (fitting.get("properties") or {}).get("PressureClass"),
                 "PressureRange": _pressure_class_pa(fitting),
             })
@@ -2554,6 +2808,7 @@ def add_road_to_ifc(
     coordinate_mode="absolute",
     origin_tuple=None,
     progress_callback=None,
+    bridge_container=None,
 ):
     """Add a road to the IFC file with all its components (carriageway, kerbs, footpaths, etc.).
     
@@ -2615,7 +2870,7 @@ def add_road_to_ifc(
             comp_type = "road-marking"
         # Live Render accepts `custom` for unknown mesh types; identify grading by source/feature.
         if (
-            comp_type == "grading"
+            comp_type in ("grading", "grading-skirt")
             or component.get("featureType") == "grading"
             or source_type in ("road-grading-skirt", "hardstanding-grading", "grading-skirt")
         ):
@@ -2632,12 +2887,14 @@ def add_road_to_ifc(
             element_name += f"_{component.get('wideningGroupId')}"
         if component.get("islandId"):
             element_name += f"_{component.get('islandId')}"
-        if component.get("sourceType") and comp_type in ("footpath", "verge", "swale", "ditch", "wall", "fence", "hedge", "custom", "widening", "island", "kerb", "bedding", "road-marking", "raised-table", "grading") + BRIDGE_COMP_TYPES:
+        if component.get("sourceType") and comp_type in ("footpath", "verge", "swale", "ditch", "wall", "fence", "hedge", "custom", "widening", "island", "kerb", "bedding", "road-marking", "raised-table", "tactile-paving", "grading") + BRIDGE_COMP_TYPES:
             element_name += f"_{component.get('sourceType')}"
         if component.get("markingId"):
             element_name += f"_{component.get('markingId')}"
         if component.get("raisedTableId"):
             element_name += f"_{component.get('raisedTableId')}"
+        if component.get("tactilePavingId"):
+            element_name += f"_{component.get('tactilePavingId')}"
         if component.get("bridgeSpanId"):
             element_name += f"_{component.get('bridgeSpanId')}"
         if component.get("gullyId"):
@@ -2650,11 +2907,13 @@ def add_road_to_ifc(
         # Update progress every 10 components or at key milestones
         if progress_callback and (comp_idx % 10 == 0 or comp_idx == total_components - 1):
             progress_callback(comp_idx + 1, total_components, f"Processing component {comp_idx + 1}/{total_components}: {comp_type}")
+
+        target_container = (bridge_container or storey) if comp_type in BRIDGE_COMP_TYPES else storey
         
-        if comp_type in ("carriageway", "road-marking"):
+        if comp_type in ("carriageway", "road-marking") or comp_type.startswith("road-marking"):
             # Carriageway and road markings are triangulated meshes
             element = create_road_mesh_element(
-                ifc_file, storey, context,
+                ifc_file, target_container, context,
                 element_name, component,
                 origin_tuple, coordinate_mode, color_hex,
                 comp_type,
@@ -2666,21 +2925,21 @@ def add_road_to_ifc(
             # Triangulated island kerbs (and similar) export as meshes; swept paths use centerline profiles.
             if len(vertices) >= 3 and len(indices) >= 3:
                 element = create_road_mesh_element(
-                    ifc_file, storey, context,
+                    ifc_file, target_container, context,
                     element_name, component,
                     origin_tuple, coordinate_mode, color_hex,
                     comp_type,
                 )
             else:
                 element = create_road_swept_element(
-                    ifc_file, storey, context,
+                    ifc_file, target_container, context,
                     element_name, component, comp_type,
                     origin_tuple, coordinate_mode, color_hex
                 )
             if element:
                 created_elements.append(element)
                 
-        elif comp_type in ("footpath", "verge", "swale", "ditch", "wall", "fence", "hedge", "custom", "widening", "island", "raised-table", "grading", "gully", "gully-connection") + BRIDGE_COMP_TYPES:
+        elif comp_type in ("footpath", "verge", "swale", "ditch", "wall", "fence", "hedge", "custom", "widening", "island", "raised-table", "tactile-paving", "grading", "gully", "gully-connection") + BRIDGE_COMP_TYPES:
             # Offset features and widening fold strips are exported as triangulated meshes.
             # They preserve exact geometry including crossfalls, profiles, and layers
             vertices = component.get("vertices", [])
@@ -2691,7 +2950,7 @@ def add_road_to_ifc(
                 log(f"[ROAD]   ⚠️ {comp_type} has insufficient geometry: {len(vertices)} vertices, {len(indices)} indices")
             else:
                 element = create_road_mesh_element(
-                    ifc_file, storey, context,
+                    ifc_file, target_container, context,
                     element_name, component,
                     origin_tuple, coordinate_mode, color_hex,
                     comp_type  # Pass component type for appropriate IFC class
@@ -2757,14 +3016,18 @@ def create_road_mesh_element(
     ifc_file, storey, context,
     element_name, component,
     origin_tuple, coordinate_mode, color_hex,
-    comp_type="carriageway"
+    comp_type="carriageway",
+    is_site_mesh=False,
+    skip_container=False,
 ):
-    """Create a triangulated mesh element for road components.
+    """Create a triangulated mesh element for road and site components.
     
     Uses IfcTriangulatedFaceSet for accurate mesh representation.
     
     Args:
-        comp_type: Component type ('carriageway', 'footpath', 'verge', 'swale', 'ditch', 'wall', 'fence', 'hedge', 'custom')
+        comp_type: Component type ('carriageway', 'footpath', 'verge', 'swale', 'ditch', 'wall', 'fence', 'hedge', 'custom', ...)
+        is_site_mesh: True when called from add_site_mesh_element_to_ifc so site elements never get Pset_InfraGridRoadComponent
+        skip_container: True when the caller aggregates the element into a parent assembly (e.g. IfcStair) instead of spatial containment
     """
     vertices = component.get("vertices", [])
     indices = component.get("indices", [])
@@ -2803,13 +3066,19 @@ def create_road_mesh_element(
     # Create IFC cartesian point list
     coord_list = ifc_file.createIfcCartesianPointList3D(ifc_vertices)
     
-    # Create triangle indices (IFC uses 1-based indexing)
-    # Group indices into triangles
+    # Create triangle indices (IFC uses 1-based indexing).
+    # Converting Y-up (x, y, z) -> Z-up (x, z, y) is a reflection (det = -1), so
+    # flip winding (a, c, b) to restore outward normals and positive signed volume.
+    v_count = len(ifc_vertices)
     triangles = []
-    for i in range(0, len(indices), 3):
-        if i + 2 < len(indices):
-            # IFC uses 1-based indexing
-            triangles.append((indices[i] + 1, indices[i + 1] + 1, indices[i + 2] + 1))
+    for i in range(0, len(indices) - 2, 3):
+        a, b, c = int(indices[i]), int(indices[i + 1]), int(indices[i + 2])
+        if 0 <= a < v_count and 0 <= b < v_count and 0 <= c < v_count and a != b and b != c and a != c:
+            triangles.append((a + 1, c + 1, b + 1))
+
+    if not triangles:
+        log(f"[ROAD]     ⚠️ No valid triangles for {element_name}")
+        return None
     
     # Create triangulated face set
     face_set = ifc_file.createIfcTriangulatedFaceSet(
@@ -2831,20 +3100,20 @@ def create_road_mesh_element(
     # Create product definition shape
     product_shape = ifc_file.createIfcProductDefinitionShape(None, None, [shape_rep])
     
-    # Determine appropriate IFC class based on component type
-    # Use IfcSlab with PAVING for all surface features to ensure visibility in IFC viewers
-    # This matches footpath which is working correctly
+    # Determine appropriate IFC4 class based on component type.
+    # Double-quoted literals are scanned by src/services/ifcBackendTypeCoverage.test.ts.
+    object_type_override = None
     if comp_type == "carriageway":
         ifc_class = "IfcSlab"
         predefined_type = "PAVING"
-    elif comp_type == "road-marking":
+    elif comp_type == "road-marking" or comp_type.startswith("road-marking"):
         ifc_class = "IfcSlab"
         predefined_type = "PAVING"
-    elif comp_type in ("footpath", "verge", "swale", "ditch", "widening", "hardstanding", "island"):
-        # All surface features use IfcSlab with PAVING for consistent visibility
+    elif comp_type in ("footway", "footpath", "verge", "swale", "ditch", "widening", "hardstanding", "island", "layer"):
+        # All surface features use IfcSlab with PAVING in IFC4 for consistent visibility
         ifc_class = "IfcSlab"
         predefined_type = "PAVING"
-    elif comp_type in ("aco-channel", "aco-grate", "aco-concrete", "bwh-cover", "bwh-saddle"):
+    elif comp_type in ("aco-channel", "aco-body", "aco-grate", "aco-grate-frame", "aco-grate-bars", "aco-concrete", "bwh-cover", "bwh-saddle"):
         ifc_class = "IfcSlab"
         predefined_type = "PAVING"
     elif comp_type == "raised-table":
@@ -2852,9 +3121,16 @@ def create_road_mesh_element(
         # sitting on the carriageway. Export as a paving slab for viewer visibility.
         ifc_class = "IfcSlab"
         predefined_type = "PAVING"
+    elif comp_type in ("tactile-paving", "stair-tactile"):
+        # Tactile paving surface covering on footways / crossings / islands / stairs.
+        ifc_class = "IfcCovering"
+        predefined_type = "FLOORING"
     elif comp_type == "bridge-deck":
         ifc_class = "IfcSlab"
         predefined_type = "FLOOR"
+    elif comp_type == "bridge-backwall":
+        ifc_class = "IfcWall"
+        predefined_type = "RETAININGWALL"
     elif comp_type in ("bridge-abutment", "bridge-upstand", "bridge-wingwall"):
         ifc_class = "IfcWall"
         predefined_type = "USERDEFINED"
@@ -2910,8 +3186,7 @@ def create_road_mesh_element(
         ifc_class = "IfcFooting"
         predefined_type = "USERDEFINED"
     elif comp_type == "bridge-arch-fill":
-        # IfcEarthworksFill is IFC4x3 only; this file is IFC4, so spandrel fill
-        # rides as a proxy rather than being silently dropped.
+        # IfcEarthworksFill is IFC4x3 only; in IFC4 spandrel fill rides as a proxy.
         ifc_class = "IfcBuildingElementProxy"
         predefined_type = "USERDEFINED"
     elif comp_type == "bridge-diaphragm":
@@ -2964,13 +3239,21 @@ def create_road_mesh_element(
     elif comp_type == "bridge-approach-slab":
         ifc_class = "IfcSlab"
         predefined_type = "FLOOR"
-    elif comp_type == "grading":
-        # Cut/fill skirts. IfcSlab + PAVING matches other site surfaces so viewers show them.
+    elif comp_type in ("grading", "grading-skirt"):
+        # Cut/fill skirts. IfcSlab + PAVING in IFC4; IfcEarthworksFill in IFC4X3.
         ifc_class = "IfcSlab"
         predefined_type = "PAVING"
+    elif component.get("sourceType") == "boundary-treatment-coping":
+        # Boundary wall coping / capping stone exported as a capping beam (matching wall-coping).
+        ifc_class = "IfcBeam"
+        predefined_type = "USERDEFINED"
     elif comp_type == "wall":
         ifc_class = "IfcWall"
-        predefined_type = "USERDEFINED"
+        predefined_type = (
+            "SOLIDWALL"
+            if str(component.get("sourceType") or "").startswith("boundary-treatment-")
+            else "USERDEFINED"
+        )
     elif comp_type == "wall-stem":
         # The retaining structure itself.
         ifc_class = "IfcWall"
@@ -2990,6 +3273,12 @@ def create_road_mesh_element(
     elif comp_type == "wall-drainage":
         ifc_class = "IfcPipeSegment"
         predefined_type = "RIGIDSEGMENT"
+    elif comp_type in ("building-pad", "roadside-building-pad"):
+        ifc_class = "IfcSlab"
+        predefined_type = "BASESLAB"
+    elif comp_type == "roadside-construction-layer":
+        ifc_class = "IfcFooting"
+        predefined_type = "STRIP_FOOTING"
     elif comp_type in ("building-walls", "building-roof", "building"):
         ifc_class = "IfcBuildingElementProxy"
         predefined_type = "NOTDEFINED"
@@ -3041,6 +3330,76 @@ def create_road_mesh_element(
     elif comp_type == "gulley-pot":
         ifc_class = "IfcFlowTerminal"
         predefined_type = "USERDEFINED"
+    elif comp_type == "wavin-uic-chamber":
+        ifc_class = "IfcDistributionChamberElement"
+        predefined_type = "USERDEFINED"
+    elif comp_type in ("stair-flight", "stair-nosing"):
+        ifc_class = "IfcStairFlight"
+        predefined_type = "STRAIGHT"
+    elif comp_type == "stair-landing":
+        ifc_class = "IfcSlab"
+        predefined_type = "LANDING"
+    elif comp_type == "stair-railing":
+        ifc_class = "IfcRailing"
+        predefined_type = "HANDRAIL"
+    elif comp_type == "stair-cheek-wall":
+        ifc_class = "IfcWall"
+        predefined_type = "USERDEFINED"
+    elif comp_type in ("stair-foundation", "stair-subbase"):
+        ifc_class = "IfcFooting"
+        predefined_type = "STRIP_FOOTING"
+    elif comp_type == "stair-lighting":
+        ifc_class = "IfcLightFixture"
+        predefined_type = "USERDEFINED"
+    elif comp_type == "stair-drainage":
+        ifc_class = "IfcBuildingElementProxy"
+        predefined_type = "USERDEFINED"
+    elif comp_type in ("barrel", "culvert-barrel"):
+        ifc_class = "IfcPipeSegment"
+        predefined_type = "CULVERT"
+    elif comp_type == "barrel-roof":
+        ifc_class = "IfcSlab"
+        predefined_type = "ROOF"
+    elif comp_type == "barrel-wall":
+        ifc_class = "IfcWall"
+        predefined_type = "SOLIDWALL"
+    elif comp_type == "barrel-haunch":
+        ifc_class = "IfcBeam"
+        predefined_type = "USERDEFINED"
+    elif comp_type in ("concrete-surround", "footing", "culvert-bedding"):
+        ifc_class = "IfcFooting"
+        predefined_type = "STRIP_FOOTING"
+    elif comp_type in ("inlet-apron", "outlet-apron"):
+        ifc_class = "IfcSlab"
+        predefined_type = "BASESLAB"
+    elif comp_type in (
+        "inlet-headwall",
+        "outlet-headwall",
+        "inlet-wing-left",
+        "inlet-wing-right",
+        "outlet-wing-left",
+        "outlet-wing-right",
+        "inlet-cutoff",
+        "outlet-cutoff",
+        "inlet-flare-cheek",
+        "outlet-flare-cheek",
+        "inlet-cutwater",
+        "outlet-cutwater",
+    ):
+        ifc_class = "IfcWall"
+        predefined_type = "RETAININGWALL"
+    elif comp_type in ("inlet-coping", "outlet-coping"):
+        ifc_class = "IfcBeam"
+        predefined_type = "USERDEFINED"
+    elif comp_type in ("inlet-handrail", "outlet-handrail"):
+        ifc_class = "IfcRailing"
+        predefined_type = "HANDRAIL"
+    elif comp_type in ("inlet-grille", "outlet-grille"):
+        ifc_class = "IfcBuildingElementProxy"
+        predefined_type = "USERDEFINED"
+    elif comp_type == "segment-joint":
+        ifc_class = "IfcMechanicalFastener"
+        predefined_type = "USERDEFINED"
     elif comp_type in (
         "headwall",
         "head-wall",
@@ -3082,9 +3441,46 @@ def create_road_mesh_element(
     elif comp_type in ("duct-hanger", "cable-tray-hanger"):
         ifc_class = "IfcBuildingElementProxy"
         predefined_type = "NOTDEFINED"
-    elif comp_type == "terrain":
+    elif comp_type in ("terrain", "final-surface"):
         ifc_class = "IfcGeographicElement"
         predefined_type = "TERRAIN"
+    elif comp_type == "ground-model-stratum":
+        ifc_class = "IfcGeographicElement"
+        predefined_type = "USERDEFINED"
+        object_type_override = "GeotechnicalStratum"
+    elif comp_type == "ground-model-borehole":
+        ifc_class = "IfcGeographicElement"
+        predefined_type = "USERDEFINED"
+        object_type_override = "Borehole"
+    elif comp_type in ("pipe-flow-arrow", "pipe-gradient-stamp", "pipe-flow-sticker", "chamber-level-sticker"):
+        ifc_class = "IfcBuildingElementProxy"
+        predefined_type = "USERDEFINED"
+    elif comp_type == "bedding" and component.get("sourceType") == "boundary-treatment-footing":
+        if component.get("featureType") == "rubber-foot":
+            # Temporary Heras / hoarding feet sit on the surface — not a foundation.
+            ifc_class = "IfcMember"
+            predefined_type = "USERDEFINED"
+        else:
+            ifc_class = "IfcFooting"
+            predefined_type = "PAD_FOOTING" if component.get("featureType") == "post-pads" else "STRIP_FOOTING"
+    elif comp_type in ("kerb", "bedding", "haunch"):
+        # Explicit IFC4 branch matching swept kerbs/bedding/haunch and dxf3d/ifcClassLayer.ts
+        ifc_class = "IfcBuildingElementProxy"
+        predefined_type = "USERDEFINED"
+    elif comp_type == "fence" and component.get("featureType") == "bollard-string":
+        ifc_class = "IfcColumn"
+        predefined_type = "COLUMN"
+    elif comp_type == "fence" and (
+        component.get("featureType") in ("metal-railings", "knee-rail", "vrs-barrier", "pedestrian-guardrail")
+        or str(component.get("sourceType") or "").startswith("boundary-treatment-")
+    ):
+        ifc_class = "IfcRailing"
+        predefined_type = "GUARDRAIL" if component.get("featureType") == "vrs-barrier" else (
+            "HANDRAIL" if component.get("featureType") == "pedestrian-guardrail" else "GUARDRAIL"
+        )
+    elif comp_type == "hedge" and str(component.get("sourceType") or "").startswith("boundary-treatment-"):
+        ifc_class = "IfcGeographicElement"
+        predefined_type = "USERDEFINED"
     elif comp_type in ("fence", "hedge", "custom"):
         # Use IfcSlab for fence/hedge too to ensure visibility (they're surface features)
         # IfcBuildingElementProxy might not render in some viewers
@@ -3094,19 +3490,83 @@ def create_road_mesh_element(
         # Default fallback
         ifc_class = "IfcSlab"
         predefined_type = "PAVING"
+
+    # Upgrade to native ISO 16739-1:2024 civil infrastructure entities under IFC4X3_ADD2.
+    if _is_ifc4x3(ifc_file):
+        if comp_type in ("carriageway", "footway", "footpath", "widening", "layer"):
+            ifc_class = "IfcPavement"
+            predefined_type = "FLEXIBLE"
+        elif comp_type in ("island", "raised-table", "hardstanding"):
+            ifc_class = "IfcPavement"
+            predefined_type = "USERDEFINED"
+            object_type_override = comp_type
+        elif comp_type in ("kerb", "parking-island-kerb"):
+            ifc_class = "IfcKerb"
+            predefined_type = "USERDEFINED"
+            object_type_override = comp_type
+        elif (
+            (comp_type in ("bedding", "haunch") and component.get("sourceType") != "boundary-treatment-footing")
+            or comp_type == "roadside-construction-layer"
+        ):
+            ifc_class = "IfcCourse"
+            predefined_type = "USERDEFINED"
+            object_type_override = comp_type
+        elif comp_type in ("grading", "grading-skirt", "bridge-arch-fill"):
+            ifc_class = "IfcEarthworksFill"
+            predefined_type = "USERDEFINED"
+            object_type_override = comp_type
+        elif comp_type == "road-marking" or comp_type.startswith("road-marking"):
+            # IfcSurfaceFeature requires IfcRelAdheresToElement in IFC4X3; IfcSign.MARKER
+            # can be directly contained in IfcRoad with zero schema errors.
+            ifc_class = "IfcSign"
+            predefined_type = "MARKER"
+            object_type_override = comp_type
+        elif comp_type == "bridge-bearing":
+            ifc_class = "IfcBearing"
+            predefined_type = "USERDEFINED"
+            object_type_override = comp_type
+        elif comp_type == "bridge-approach-slab":
+            ifc_class = "IfcSlab"
+            predefined_type = "APPROACH_SLAB"
+        elif (
+            comp_type in ("traffic-signal", "traffic-signal-column", "signal-head", "signal-board", "signal-aspect")
+            or comp_type.startswith("traffic-signal")
+        ):
+            ifc_class = "IfcSignal"
+            predefined_type = "USERDEFINED"
+            object_type_override = comp_type
+        elif comp_type == "parking-sign":
+            ifc_class = "IfcSign"
+            predefined_type = "USERDEFINED"
+            object_type_override = comp_type
+        elif comp_type == "ground-model-stratum":
+            ifc_class = "IfcGeotechnicalStratum"
+            predefined_type = "SOLID"
+            object_type_override = None
+        elif comp_type == "ground-model-borehole":
+            ifc_class = "IfcBorehole"
+            predefined_type = None
+            object_type_override = None
+        elif comp_type == "wavin-uic-chamber":
+            ifc_class = "IfcDistributionChamberElement"
+            predefined_type = "INSPECTIONCHAMBER"
+            object_type_override = None
     
     # Create the element
     try:
         log(f"[ROAD]     Creating IFC element: class={ifc_class}, predefined_type={predefined_type}, name={element_name}")
-        road_element = ifc_run(
-            "root.create_entity",
-            file=ifc_file,
-            ifc_class=ifc_class,
-            name=element_name,
-            predefined_type=predefined_type,
-        )
-        # IFC4 CorrectPredefinedType: USERDEFINED requires ObjectType.
-        if predefined_type == "USERDEFINED" and not getattr(road_element, "ObjectType", None):
+        create_kwargs = {
+            "file": ifc_file,
+            "ifc_class": ifc_class,
+            "name": element_name,
+        }
+        if predefined_type is not None:
+            create_kwargs["predefined_type"] = predefined_type
+        road_element = ifc_run("root.create_entity", **create_kwargs)
+        # IFC4/IFC4X3 CorrectPredefinedType: USERDEFINED requires ObjectType.
+        if object_type_override and hasattr(road_element, "ObjectType"):
+            road_element.ObjectType = object_type_override
+        elif getattr(road_element, "PredefinedType", None) == "USERDEFINED" and not getattr(road_element, "ObjectType", None):
             road_element.ObjectType = comp_type
         log(f"[ROAD]     ✅ Created IFC element: {road_element}")
     except Exception as e:
@@ -3127,15 +3587,16 @@ def create_road_mesh_element(
         traceback.print_exc()
         return None
     
-    # Assign to spatial container
-    try:
-        assign_to_container(ifc_file, [road_element], storey)
-        log(f"[ROAD]     ✅ Assigned to storey")
-    except Exception as e:
-        log(f"[ROAD]     ❌ ERROR assigning to storey: {e}")
-        import traceback
-        traceback.print_exc()
-        # Don't return None here - element is still valid even if container assignment fails
+    # Assign to spatial container (unless aggregated into a parent assembly like IfcStair)
+    if not skip_container:
+        try:
+            assign_to_container(ifc_file, [road_element], storey)
+            log(f"[ROAD]     ✅ Assigned to storey")
+        except Exception as e:
+            log(f"[ROAD]     ❌ ERROR assigning to storey: {e}")
+            import traceback
+            traceback.print_exc()
+            # Don't return None here - element is still valid even if container assignment fails
     
     # Apply color if provided
     if color_hex:
@@ -3145,16 +3606,18 @@ def create_road_mesh_element(
         except Exception as e:
             log(f"[ROAD]     ⚠️ WARNING: Could not apply color: {e}")
 
-    # Site mesh element types (buildings, ducts, cable trays, terrain) carry
-    # their own Pset_InfraGridSiteElement instead of the road component pset.
+    # Site mesh elements carry their own Pset_InfraGridSiteElement (plus discipline
+    # psets such as Pset_InfraGridCulvert / Pset_InfraGridGroundModel / Pset_StairCommon)
+    # and must never receive a spurious Pset_InfraGridRoadComponent.
     site_mesh_comp_types = (
-        "building-walls", "building-roof", "building",
-        "duct", "duct-hanger", "cable-tray", "cable-tray-hanger", "terrain",
+        "building-walls", "building-roof", "building", "building-pad", "roadside-building-pad",
+        "duct", "duct-hanger", "cable-tray", "cable-tray-hanger", "terrain", "final-surface",
+        "ground-model-stratum", "ground-model-borehole", "wavin-uic-chamber",
         "pipe-flow-arrow", "pipe-gradient-stamp", "pipe-flow-sticker",
         "chamber-level-sticker",
         "electrical-utility-body", "electrical-utility", "electrical-conduit-spur",
     )
-    if comp_type not in site_mesh_comp_types:
+    if not is_site_mesh and comp_type not in site_mesh_comp_types:
         try:
             add_custom_property_set(ifc_file, road_element, "Pset_InfraGridRoadComponent", {
                 "ComponentType": comp_type,
@@ -3176,7 +3639,7 @@ def create_road_mesh_element(
                 "RelatedWideningGroupIds": component.get("relatedWideningGroupIds", []),
             })
             if (
-                comp_type == "grading"
+                comp_type in ("grading", "grading-skirt")
                 or component.get("featureType") == "grading"
                 or component.get("gradingSteps")
                 or component.get("gradingRatio") is not None
@@ -3189,6 +3652,75 @@ def create_road_mesh_element(
                     "SteppedInterface": component.get("steppedInterface"),
                     "Steps": json.dumps(grading_steps) if grading_steps else None,
                     "StepCount": len(grading_steps) if isinstance(grading_steps, list) else None,
+                })
+            if comp_type == "tactile-paving" or component.get("tactilePavingId"):
+                add_custom_property_set(ifc_file, road_element, "Pset_InfraGridTactilePaving", {
+                    "TactilePavingId": component.get("tactilePavingId"),
+                    "Pattern": component.get("tactilePattern"),
+                    "TileSizeMm": component.get("tactileTileSizeMm"),
+                    "AreaM2": component.get("tactileAreaM2"),
+                    "TileCount": component.get("tactileTileCount"),
+                    "DepthM": component.get("tactileDepthM"),
+                    "WidthM": component.get("tactileWidthM"),
+                    "LeftExtentM": component.get("tactileLeftExtentM"),
+                    "RightExtentM": component.get("tactileRightExtentM"),
+                    "StemWidthM": component.get("tactileStemWidthM"),
+                    "StemLengthM": component.get("tactileStemLengthM"),
+                    "OrientationMode": component.get("tactileOrientationMode"),
+                })
+            if component.get("trafficCalming"):
+                tc = component.get("trafficCalming") or {}
+                add_custom_property_set(ifc_file, road_element, "Pset_InfraGridTrafficCalming", {
+                    "FeatureKind": tc.get("featureKind"),
+                    "Label": tc.get("label"),
+                    "Side": tc.get("side"),
+                    "StartChainage": tc.get("startChainage"),
+                    "EndChainage": tc.get("endChainage"),
+                    "HeightMm": tc.get("heightMm"),
+                    "StartRampLengthM": tc.get("startRampLengthM"),
+                    "EndRampLengthM": tc.get("endRampLengthM"),
+                    "PlateauLengthM": tc.get("plateauLengthM"),
+                    "RampProfile": tc.get("rampProfile"),
+                    "EntryGradient": tc.get("entryGradient"),
+                    "ExitGradient": tc.get("exitGradient"),
+                    "SkewAngleDeg": tc.get("skewAngleDeg"),
+                    "KerbGapLeftM": tc.get("kerbGapLeftM"),
+                    "KerbGapRightM": tc.get("kerbGapRightM"),
+                    "LinkedRamps": tc.get("linkedRamps"),
+                    "Material": tc.get("material"),
+                    "DesignStandard": tc.get("designStandard"),
+                    "DesignPresetId": tc.get("designPresetId"),
+                    "GroupId": tc.get("groupId"),
+                    "RampMarkings": tc.get("rampMarkings"),
+                    "PlanAreaM2": tc.get("planAreaM2"),
+                    "VolumeM3": tc.get("volumeM3"),
+                    "ComplianceStatus": tc.get("complianceStatus"),
+                })
+            if component.get("boundaryTreatment"):
+                bt = component.get("boundaryTreatment") or {}
+                add_custom_property_set(ifc_file, road_element, "Pset_InfraGridBoundaryTreatment", {
+                    "Kind": bt.get("kind"),
+                    "Part": bt.get("part"),
+                    "HeightM": bt.get("heightM"),
+                    "ThicknessM": bt.get("thicknessM"),
+                    "FollowMode": bt.get("followMode"),
+                    "BayWidthM": bt.get("bayWidthM"),
+                    "StepDropM": bt.get("stepDropM"),
+                    "PostSpacingM": bt.get("postSpacingM"),
+                    "PostWidthM": bt.get("postWidthM"),
+                    "FoundationMode": bt.get("foundationMode"),
+                    "FootingWidthM": bt.get("footingWidthM"),
+                    "FootingDepthM": bt.get("footingDepthM"),
+                    "PostPadWidthM": bt.get("postPadWidthM"),
+                    "PostPadDepthM": bt.get("postPadDepthM"),
+                    "PostPadShape": bt.get("postPadShape"),
+                    "BurialDepthM": bt.get("burialDepthM"),
+                    "BaseOffsetM": bt.get("baseOffsetM"),
+                    "BollardType": bt.get("bollardType"),
+                    "PostSection": bt.get("postSection"),
+                    "PostShape": bt.get("postShape"),
+                    "InfillStyle": bt.get("infillStyle"),
+                    "IsClosedLoop": bt.get("isClosedLoop"),
                 })
             if comp_type in BRIDGE_COMP_TYPES:
                 add_custom_property_set(ifc_file, road_element, "Pset_InfraGridBridgeElement", {
@@ -3210,6 +3742,23 @@ def create_road_mesh_element(
                 })
         except Exception as e:
             log(f"[ROAD]     ⚠️ WARNING: Could not apply road component properties: {e}")
+    elif is_site_mesh and (
+        comp_type in ("grading", "grading-skirt")
+        or component.get("gradingSteps")
+        or component.get("gradingRatio") is not None
+    ):
+        try:
+            grading_steps = component.get("gradingSteps")
+            add_custom_property_set(ifc_file, road_element, "Pset_InfraGridGrading", {
+                "Ratio": component.get("gradingRatio"),
+                "Direction": component.get("gradingDirection"),
+                "MaxDistance": component.get("gradingMaxDistance"),
+                "SteppedInterface": component.get("steppedInterface"),
+                "Steps": json.dumps(grading_steps) if grading_steps else None,
+                "StepCount": len(grading_steps) if isinstance(grading_steps, list) else None,
+            })
+        except Exception as e:
+            log(f"[ROAD]     ⚠️ WARNING: Could not apply grading properties: {e}")
     
     log(f"[ROAD]     ✅ Successfully created {comp_type} element: {element_name}")
     return road_element
@@ -3383,14 +3932,19 @@ def create_road_swept_element(
     product_shape = ifc_file.createIfcProductDefinitionShape(None, None, [shape_rep])
     
     # Determine IFC class based on component type
+    is_4x3 = _is_ifc4x3(ifc_file)
     if comp_type == "kerb":
-        ifc_class = "IfcCurbType" if hasattr(ifcopenshell, 'IfcCurbType') else "IfcBuildingElementProxy"
+        ifc_class = "IfcKerb" if is_4x3 else "IfcBuildingElementProxy"
         predefined_type = "USERDEFINED"
     elif comp_type == "footway":
-        ifc_class = "IfcSlab"
-        predefined_type = "PAVING"
+        if is_4x3:
+            ifc_class = "IfcPavement"
+            predefined_type = "FLEXIBLE"
+        else:
+            ifc_class = "IfcSlab"
+            predefined_type = "PAVING"
     elif comp_type in ("bedding", "haunch"):
-        ifc_class = "IfcBuildingElementProxy"
+        ifc_class = "IfcCourse" if is_4x3 else "IfcBuildingElementProxy"
         predefined_type = "USERDEFINED"
     else:
         ifc_class = "IfcBuildingElementProxy"
@@ -3404,6 +3958,8 @@ def create_road_swept_element(
         name=element_name,
         predefined_type=predefined_type,
     )
+    if getattr(element, "PredefinedType", None) == "USERDEFINED" and not getattr(element, "ObjectType", None):
+        element.ObjectType = comp_type
     
     # Set placement at origin
     placement = _origin_placement(ifc_file)
@@ -4427,13 +4983,65 @@ def add_light_connection_to_ifc(
         sampled.append(points[-1])  # End with last point
         return sampled
     
-    # Use Catmull-Rom spline interpolation (same as Three.js in the 3D viewer)
-    # This creates smooth curves through the control points
-    # 512 samples for bends ensures smooth curves even in faceted IFC viewers
-    sampled_points = sample_path_with_catmull_rom(points_ifc, num_segments=512)
-    
-    log(f"[LIGHT CONNECTION]   Sampled {len(sampled_points)} points from {len(points_ifc)} control points")
-    
+    def offset_path_xy(pts, half_spacing):
+        """Offset a 3D Z-up polyline in plan XY by +half_spacing and -half_spacing with mitred corners."""
+        n = len(pts)
+        seg_normals = []
+        last_normal = (1.0, 0.0)
+        for i in range(n - 1):
+            dx = pts[i + 1][0] - pts[i][0]
+            dy = pts[i + 1][1] - pts[i][1]
+            horiz = math.hypot(dx, dy)
+            if horiz > 1e-6:
+                last_normal = (-dy / horiz, dx / horiz)
+            seg_normals.append(last_normal)
+        # Back-fill leading vertical segments if any
+        for i in range(n - 2, -1, -1):
+            dx = pts[i + 1][0] - pts[i][0]
+            dy = pts[i + 1][1] - pts[i][1]
+            if math.hypot(dx, dy) <= 1e-6 and i + 1 < len(seg_normals):
+                seg_normals[i] = seg_normals[i + 1]
+
+        left_pts = []
+        right_pts = []
+        for i in range(n):
+            if i == 0:
+                nx, ny = seg_normals[0]
+                scale = 1.0
+            elif i == n - 1:
+                nx, ny = seg_normals[-1]
+                scale = 1.0
+            else:
+                n0 = seg_normals[i - 1]
+                n1 = seg_normals[i]
+                bx = n0[0] + n1[0]
+                by = n0[1] + n1[1]
+                blen = math.hypot(bx, by)
+                if blen > 1e-6:
+                    nx, ny = bx / blen, by / blen
+                    dot = nx * n0[0] + ny * n0[1]
+                    scale = min(1.0 / max(dot, 0.4), 2.5)
+                else:
+                    nx, ny = n0
+                    scale = 1.0
+            off = half_spacing * scale
+            p = pts[i]
+            left_pts.append((p[0] + nx * off, p[1] + ny * off, p[2]))
+            right_pts.append((p[0] - nx * off, p[1] - ny * off, p[2]))
+        return [left_pts, right_pts]
+
+    is_double_conduit = str(conduit_type or "single").strip().lower() == "2-conduit"
+    if is_double_conduit:
+        spacing_mm = connection_data.get("conduitSpacing")
+        if spacing_mm is not None and float(spacing_mm) > 0:
+            half_spacing = float(spacing_mm) / 2000.0
+        else:
+            half_spacing = radius * 1.15
+        conduit_paths = offset_path_xy(points_ifc, half_spacing)
+        log(f"[LIGHT CONNECTION]   2-conduit mode: generating 2 parallel paths (half_spacing={half_spacing:.4f}m)")
+    else:
+        conduit_paths = [points_ifc]
+
     # Create circular profile for extrusion (same as pipes)
     circle_profile = ifc_file.createIfcCircleProfileDef(
         "AREA",  # ProfileType
@@ -4454,86 +5062,92 @@ def add_light_connection_to_ifc(
     
     # Calculate overlap to eliminate gaps at bends
     overlap = radius * 0.3  # Smaller overlap since we have many segments
-    
-    for i in range(len(sampled_points) - 1):
-        pt1 = sampled_points[i]
-        pt2 = sampled_points[i + 1]
-        
-        # Calculate direction vector
-        dx = pt2[0] - pt1[0]
-        dy = pt2[1] - pt1[1]
-        dz = pt2[2] - pt1[2]
-        
-        # Calculate segment length
-        length = math.sqrt(dx*dx + dy*dy + dz*dz)
-        
-        if length < 0.001:
-            continue  # Skip zero-length segments
-        
-        total_length += length
-        
-        # Normalize direction
-        dir_x = dx / length
-        dir_y = dy / length
-        dir_z = dz / length
-        
-        # Extend segment to overlap at joints (except at very start and very end)
-        start_extension = overlap if i > 0 else 0
-        end_extension = overlap if i < len(sampled_points) - 2 else 0
-        extended_length = length + start_extension + end_extension
-        
-        # Offset start point backwards along direction for overlap
-        start_pt = [
-            pt1[0] - dir_x * start_extension,
-            pt1[1] - dir_y * start_extension,
-            pt1[2] - dir_z * start_extension
-        ]
-        
-        # Create axis placement at extended start point
-        position = ifc_file.createIfcCartesianPoint(tuple(start_pt))
-        
-        # Calculate reference direction (perpendicular to extrusion)
-        # Use cross product with world Z or Y to get a perpendicular vector
-        if abs(dir_z) < 0.9:
-            # Use Z-axis for cross product
-            ref_x = -dir_y
-            ref_y = dir_x
-            ref_z = 0.0
-        else:
-            # Use Y-axis for cross product (when direction is mostly vertical)
-            ref_x = dir_z
-            ref_y = 0.0
-            ref_z = -dir_x
-        
-        # Normalize reference direction
-        ref_len = math.sqrt(ref_x*ref_x + ref_y*ref_y + ref_z*ref_z)
-        if ref_len > 0.001:
-            ref_x /= ref_len
-            ref_y /= ref_len
-            ref_z /= ref_len
-        else:
-            ref_x, ref_y, ref_z = 1.0, 0.0, 0.0
-        
-        # Create axis placement with extrusion direction as Z-axis
-        axis_direction = ifc_file.createIfcDirection((dir_x, dir_y, dir_z))
-        ref_direction = ifc_file.createIfcDirection((ref_x, ref_y, ref_z))
-        
-        axis_placement = ifc_file.createIfcAxis2Placement3D(
-            position,
-            axis_direction,  # Z-axis (extrusion direction)
-            ref_direction    # X-axis (reference direction)
-        )
-        
-        # Create extruded area solid with extended length to close gaps
-        extruded_solid = ifc_file.createIfcExtrudedAreaSolid(
-            circle_profile,
-            axis_placement,
-            ifc_file.createIfcDirection((0.0, 0.0, 1.0)),  # Extrude along local Z
-            extended_length
-        )
-        
-        extruded_solids.append(extruded_solid)
-        segments_created += 1
+
+    for path_pts in conduit_paths:
+        # Use Catmull-Rom spline interpolation (same as Three.js in the 3D viewer)
+        # 512 samples for bends ensures smooth curves even in faceted IFC viewers
+        sampled_points = sample_path_with_catmull_rom(path_pts, num_segments=512)
+        log(f"[LIGHT CONNECTION]   Sampled {len(sampled_points)} points from {len(path_pts)} control points")
+
+        for i in range(len(sampled_points) - 1):
+            pt1 = sampled_points[i]
+            pt2 = sampled_points[i + 1]
+            
+            # Calculate direction vector
+            dx = pt2[0] - pt1[0]
+            dy = pt2[1] - pt1[1]
+            dz = pt2[2] - pt1[2]
+            
+            # Calculate segment length
+            length = math.sqrt(dx*dx + dy*dy + dz*dz)
+            
+            if length < 0.001:
+                continue  # Skip zero-length segments
+            
+            total_length += length
+            
+            # Normalize direction
+            dir_x = dx / length
+            dir_y = dy / length
+            dir_z = dz / length
+            
+            # Extend segment to overlap at joints (except at very start and very end)
+            start_extension = overlap if i > 0 else 0
+            end_extension = overlap if i < len(sampled_points) - 2 else 0
+            extended_length = length + start_extension + end_extension
+            
+            # Offset start point backwards along direction for overlap
+            start_pt = [
+                pt1[0] - dir_x * start_extension,
+                pt1[1] - dir_y * start_extension,
+                pt1[2] - dir_z * start_extension
+            ]
+            
+            # Create axis placement at extended start point
+            position = ifc_file.createIfcCartesianPoint(tuple(start_pt))
+            
+            # Calculate reference direction (perpendicular to extrusion)
+            # Use cross product with world Z or Y to get a perpendicular vector
+            if abs(dir_z) < 0.9:
+                # Use Z-axis for cross product
+                ref_x = -dir_y
+                ref_y = dir_x
+                ref_z = 0.0
+            else:
+                # Use Y-axis for cross product (when direction is mostly vertical)
+                ref_x = dir_z
+                ref_y = 0.0
+                ref_z = -dir_x
+            
+            # Normalize reference direction
+            ref_len = math.sqrt(ref_x*ref_x + ref_y*ref_y + ref_z*ref_z)
+            if ref_len > 0.001:
+                ref_x /= ref_len
+                ref_y /= ref_len
+                ref_z /= ref_len
+            else:
+                ref_x, ref_y, ref_z = 1.0, 0.0, 0.0
+            
+            # Create axis placement with extrusion direction as Z-axis
+            axis_direction = ifc_file.createIfcDirection((dir_x, dir_y, dir_z))
+            ref_direction = ifc_file.createIfcDirection((ref_x, ref_y, ref_z))
+            
+            axis_placement = ifc_file.createIfcAxis2Placement3D(
+                position,
+                axis_direction,  # Z-axis (extrusion direction)
+                ref_direction    # X-axis (reference direction)
+            )
+            
+            # Create extruded area solid with extended length to close gaps
+            extruded_solid = ifc_file.createIfcExtrudedAreaSolid(
+                circle_profile,
+                axis_placement,
+                ifc_file.createIfcDirection((0.0, 0.0, 1.0)),  # Extrude along local Z
+                extended_length
+            )
+            
+            extruded_solids.append(extruded_solid)
+            segments_created += 1
     
     if not extruded_solids:
         log(f"[LIGHT CONNECTION] ⚠️ No valid segments created for {connection_id}")
@@ -5002,6 +5616,59 @@ def create_sign_geometry(
     return solids, svg_shapes_with_colors
 
 
+def _create_tapered_frustum_face_set(
+    ifc_file,
+    pos_x,
+    pos_y,
+    pos_z,
+    height,
+    bottom_radius,
+    top_radius,
+    num_segments=24,
+):
+    """Build a closed tapered cylindrical frustum as an IfcTriangulatedFaceSet with outward normals."""
+    z0 = float(pos_z)
+    z1 = float(pos_z) + float(height)
+    r0 = max(float(bottom_radius), 1e-4)
+    r1 = max(float(top_radius), 1e-4)
+    cx = float(pos_x)
+    cy = float(pos_y)
+    n = max(8, int(num_segments))
+
+    vertices = []
+    # 1..n: bottom ring
+    for i in range(n):
+        theta = (2.0 * math.pi * i) / n
+        vertices.append((cx + r0 * math.cos(theta), cy + r0 * math.sin(theta), z0))
+    # n+1..2n: top ring
+    for i in range(n):
+        theta = (2.0 * math.pi * i) / n
+        vertices.append((cx + r1 * math.cos(theta), cy + r1 * math.sin(theta), z1))
+    # 2n+1: bottom center, 2n+2: top center
+    vertices.append((cx, cy, z0))
+    vertices.append((cx, cy, z1))
+
+    bc = 2 * n + 1
+    tc = 2 * n + 2
+    triangles = []
+    for i in range(n):
+        j = (i + 1) % n
+        b0 = i + 1
+        b1 = j + 1
+        t0 = n + i + 1
+        t1 = n + j + 1
+        # Side quad (outward radial normal)
+        triangles.append((b0, b1, t1))
+        triangles.append((b0, t1, t0))
+        # Top cap (+Z outward normal)
+        triangles.append((tc, t0, t1))
+        # Bottom cap (-Z outward normal)
+        triangles.append((bc, b1, b0))
+
+    coord_list = ifc_file.createIfcCartesianPointList3D(vertices)
+    return ifc_file.createIfcTriangulatedFaceSet(coord_list, None, True, triangles, None)
+
+
 def add_public_light_to_ifc(
     ifc_file,
     storey,
@@ -5075,32 +5742,44 @@ def add_public_light_to_ifc(
         fixture_solids = []  # For housing color
         
         # === POLE ===
-        # Create tapered cylinder for pole using IfcExtrudedAreaSolid with circle profile
-        # For simplicity, use average radius (proper taper would need IfcSweptDiskSolid)
-        avg_radius = (bottom_radius + top_radius) / 2
-        pole_profile = ifc_file.createIfcCircleProfileDef(
-            "AREA",
-            None,
-            ifc_file.createIfcAxis2Placement2D(
-                ifc_file.createIfcCartesianPoint((0.0, 0.0)),
-                None
-            ),
-            avg_radius
-        )
-        
-        # Pole placement (at base position, extruding upward)
-        pole_placement = ifc_file.createIfcAxis2Placement3D(
-            ifc_file.createIfcCartesianPoint((pos_x, pos_y, pos_z)),
-            ifc_file.createIfcDirection((0.0, 0.0, 1.0)),  # Extrude up (Z)
-            ifc_file.createIfcDirection((1.0, 0.0, 0.0))
-        )
-        
-        pole_solid = ifc_file.createIfcExtrudedAreaSolid(
-            pole_profile,
-            pole_placement,
-            ifc_file.createIfcDirection((0.0, 0.0, 1.0)),
-            pole_height
-        )
+        # Build a true closed tapered frustum mesh when bottom and top radii differ;
+        # fall back to a cylinder extrusion for untapered poles.
+        if abs(bottom_radius - top_radius) > 1e-4 and bottom_radius > 0 and top_radius > 0 and pole_height > 0:
+            pole_solid = _create_tapered_frustum_face_set(
+                ifc_file,
+                pos_x,
+                pos_y,
+                pos_z,
+                pole_height,
+                bottom_radius,
+                top_radius,
+                num_segments=24,
+            )
+        else:
+            avg_radius = (bottom_radius + top_radius) / 2
+            pole_profile = ifc_file.createIfcCircleProfileDef(
+                "AREA",
+                None,
+                ifc_file.createIfcAxis2Placement2D(
+                    ifc_file.createIfcCartesianPoint((0.0, 0.0)),
+                    None
+                ),
+                avg_radius
+            )
+            
+            # Pole placement (at base position, extruding upward)
+            pole_placement = ifc_file.createIfcAxis2Placement3D(
+                ifc_file.createIfcCartesianPoint((pos_x, pos_y, pos_z)),
+                ifc_file.createIfcDirection((0.0, 0.0, 1.0)),  # Extrude up (Z)
+                ifc_file.createIfcDirection((1.0, 0.0, 0.0))
+            )
+            
+            pole_solid = ifc_file.createIfcExtrudedAreaSolid(
+                pole_profile,
+                pole_placement,
+                ifc_file.createIfcDirection((0.0, 0.0, 1.0)),
+                pole_height
+            )
         solids.append(pole_solid)
         pole_solids.append(pole_solid)  # Track for pole color
         
@@ -5609,13 +6288,15 @@ def add_public_light_to_ifc(
             solids.extend(sign_solids)
             
             # Create the main sign element (plate, border, straps) with background color
+            sign_ifc_class = "IfcSign" if _is_ifc4x3(ifc_file) else "IfcBuildingElementProxy"
             sign_element = ifc_run(
                 "root.create_entity",
                 file=ifc_file,
-                ifc_class="IfcBuildingElementProxy",
+                ifc_class=sign_ifc_class,
                 name=f"Sign {reference_id}",
                 predefined_type="USERDEFINED",
             )
+            sign_element.ObjectType = "Sign"
             
             # Set placement at origin (geometry is in absolute coordinates)
             placement = _origin_placement(ifc_file)
@@ -5642,29 +6323,18 @@ def add_public_light_to_ifc(
             # Assign to spatial container
             assign_to_container(ifc_file, [sign_element], storey)
             
-            # Apply colors to individual components using styled items
+            # Apply colors to individual components using shared cached surface styles
             def apply_color_to_solids(solids_list, color_hex, component_name):
-                """Apply color to a list of solids using styled items"""
+                """Apply color to a list of solids using cached styled items"""
                 if not solids_list or not color_hex:
                     return
-                rgb = hex_to_rgb(color_hex)
-                if not rgb:
+                style_assignment = _style_assignment_for(ifc_file, color_hex)
+                if style_assignment is None:
                     return
-                
-                # Create surface style for this color
-                colour_rgb = ifc_file.createIfcColourRgb(None, rgb[0], rgb[1], rgb[2])
-                surface_style_rendering = ifc_file.createIfcSurfaceStyleRendering(
-                    colour_rgb, 0.0, None, None, None, None, None, None, "FLAT"
-                )
-                surface_style = ifc_file.createIfcSurfaceStyle(
-                    f"{component_name}_{color_hex}", "BOTH", [surface_style_rendering]
-                )
-                
-                # Apply style to each solid
                 for solid in solids_list:
                     ifc_file.createIfcStyledItem(
                         solid,
-                        [ifc_file.createIfcPresentationStyleAssignment([surface_style])],
+                        [style_assignment],
                         None
                     )
                 log(f"[COLOR] Applied {color_hex} to {len(solids_list)} {component_name} parts")
@@ -5698,34 +6368,19 @@ def add_public_light_to_ifc(
                 
                 log(f"[SIGN] Processing {len(svg_shapes_with_colors)} SVG shapes in {len(color_groups)} color groups")
                 
-                # Create styled representations for each color group
+                # Create styled representations for each color group via shared style cache
                 for svg_color, svg_solids in color_groups.items():
                     try:
-                        # Parse color
-                        hex_color = svg_color.lstrip('#')
-                        r = int(hex_color[0:2], 16) / 255.0
-                        g = int(hex_color[2:4], 16) / 255.0
-                        b = int(hex_color[4:6], 16) / 255.0
-                        
-                        # Create surface style for this color
-                        colour_rgb = ifc_file.createIfcColourRgb(None, r, g, b)
-                        surface_style_rendering = ifc_file.createIfcSurfaceStyleRendering(
-                            colour_rgb, 0.0, None, None, None, None, None, None, "FLAT"
-                        )
-                        surface_style = ifc_file.createIfcSurfaceStyle(
-                            svg_color, "BOTH", [surface_style_rendering]
-                        )
-                        
-                        # Apply style to each solid in this color group
+                        style_assignment = _style_assignment_for(ifc_file, svg_color)
+                        if style_assignment is None:
+                            continue
                         for svg_solid in svg_solids:
-                            styled_item = ifc_file.createIfcStyledItem(
+                            ifc_file.createIfcStyledItem(
                                 svg_solid,
-                                [ifc_file.createIfcPresentationStyleAssignment([surface_style])],
+                                [style_assignment],
                                 None
                             )
-                        
                         log(f"[COLOR] Applied color {svg_color} to {len(svg_solids)} SVG shapes")
-                        
                     except Exception as e:
                         log(f"[SIGN] Warning: Failed to apply color {svg_color}: {e}")
                         continue
@@ -6193,32 +6848,35 @@ def add_public_light_to_ifc(
         
         # Assign to spatial container
         assign_to_container(ifc_file, [light_element], storey)
+
+        # Lighting String provenance: which string, which column, where along it.
+        lighting_string = light_data.get('lightingString')
+        if isinstance(lighting_string, dict) and lighting_string.get('roadId'):
+            add_custom_property_set(ifc_file, light_element, "Pset_InfraGrid_LightingString", {
+                "StringId": str(lighting_string.get('roadId')),
+                "StringName": lighting_string.get('stringName'),
+                "ColumnKey": lighting_string.get('columnKey'),
+                "Side": lighting_string.get('side'),
+                "Chainage": lighting_string.get('chainage'),
+                "SideOffset": lighting_string.get('sideOffsetM'),
+                "FoundationDepth": lighting_string.get('foundationDepthM'),
+                "ColumnHeight": pole_config.get('height'),
+                "Wattage": (light_data.get('lightConfig') or {}).get('wattage'),
+                "ColourTemperature": (light_data.get('lightConfig') or {}).get('colorTemperature'),
+            })
         
-        # Apply colors to individual components using styled items
-        # This allows different colors for pole, baseplate, foundation, and fixture
-        
+        # Apply colors to individual components using shared cached surface styles
         def apply_color_to_solids(solids_list, color_hex, component_name):
-            """Apply color to a list of solids using styled items"""
+            """Apply color to a list of solids using cached styled items"""
             if not solids_list or not color_hex:
                 return
-            rgb = hex_to_rgb(color_hex)
-            if not rgb:
+            style_assignment = _style_assignment_for(ifc_file, color_hex)
+            if style_assignment is None:
                 return
-            
-            # Create surface style for this color
-            colour_rgb = ifc_file.createIfcColourRgb(None, rgb[0], rgb[1], rgb[2])
-            surface_style_rendering = ifc_file.createIfcSurfaceStyleRendering(
-                colour_rgb, 0.0, None, None, None, None, None, None, "FLAT"
-            )
-            surface_style = ifc_file.createIfcSurfaceStyle(
-                f"{component_name}_{color_hex}", "BOTH", [surface_style_rendering]
-            )
-            
-            # Apply style to each solid
             for solid in solids_list:
                 ifc_file.createIfcStyledItem(
                     solid,
-                    [ifc_file.createIfcPresentationStyleAssignment([surface_style])],
+                    [style_assignment],
                     None
                 )
             log(f"[COLOR] Applied {color_hex} to {len(solids_list)} {component_name} parts")
@@ -6280,6 +6938,7 @@ def add_hardstanding_to_ifc(
         "bedding": "bedding",
         "haunch": "haunch",
         "grading": "grading",
+        "grading-skirt": "grading-skirt",
     }
 
     for comp_idx, component in enumerate(components):
@@ -6527,6 +7186,9 @@ def add_retaining_wall_to_ifc(
                 "DrainageEnabled": metadata.get("drainageEnabled"),
                 "WeepHoleSpacingM": metadata.get("weepHoleSpacingM"),
                 "WeepHoleCount": metadata.get("weepHoleCount"),
+                "FollowMode": metadata.get("followMode"),
+                "StepBayWidthM": metadata.get("stepBayWidthM"),
+                "StepBayCount": metadata.get("stepBayCount"),
             })
         except Exception as e:
             log(f"[RETAINING WALL]   ⚠️ WARNING: Could not apply wall properties: {e}")
@@ -6582,6 +7244,21 @@ def add_site_mesh_element_to_ifc(
     origin_tuple = origin_tuple or get_project_origin_tuple(project_coords)
     created_elements = []
     total_components = len(components)
+    is_steps = element_type == "steps"
+    culvert_part_types = {
+        "barrel", "culvert-barrel", "barrel-roof", "barrel-wall", "barrel-haunch",
+        "concrete-surround", "footing", "culvert-bedding",
+        "inlet-apron", "outlet-apron",
+        "inlet-headwall", "outlet-headwall",
+        "inlet-wing-left", "inlet-wing-right", "outlet-wing-left", "outlet-wing-right",
+        "inlet-cutoff", "outlet-cutoff",
+        "inlet-flare-cheek", "outlet-flare-cheek",
+        "inlet-cutwater", "outlet-cutwater",
+        "inlet-coping", "outlet-coping",
+        "inlet-handrail", "outlet-handrail",
+        "inlet-grille", "outlet-grille",
+        "segment-joint",
+    }
 
     for comp_idx, component in enumerate(components):
         comp_type = component.get("type", element_type)
@@ -6620,6 +7297,8 @@ def add_site_mesh_element_to_ifc(
             coordinate_mode,
             color_hex,
             comp_type,
+            is_site_mesh=True,
+            skip_container=is_steps,
         )
         if not element:
             log(f"[SITE MESH]   ⚠️ Failed to create element: {mesh_label}")
@@ -6635,11 +7314,82 @@ def add_site_mesh_element_to_ifc(
                 # Pset property names are conventionally PascalCase.
                 pset_values[str(key)[:1].upper() + str(key)[1:]] = value
             add_custom_property_set(ifc_file, element, "Pset_InfraGridSiteElement", pset_values)
+
+            if element_type == "culvert" or comp_type in culvert_part_types:
+                culvert_pset = {
+                    "ElementId": element_id,
+                    "Part": comp_type,
+                    "Shape": metadata.get("shape"),
+                    "Material": metadata.get("material"),
+                    "Columns": metadata.get("columns"),
+                    "Rows": metadata.get("rows"),
+                }
+                add_custom_property_set(ifc_file, element, "Pset_InfraGridCulvert", culvert_pset)
+
+            if (
+                element_type in ("ground-model", "ground-model-stratum", "ground-model-borehole")
+                or comp_type in ("ground-model-stratum", "ground-model-borehole")
+            ):
+                gm_pset = {
+                    "ElementId": element_id,
+                    "ComponentType": comp_type,
+                }
+                for key, value in metadata.items():
+                    gm_pset[str(key)[:1].upper() + str(key)[1:]] = value
+                add_custom_property_set(ifc_file, element, "Pset_InfraGridGroundModel", gm_pset)
         except Exception as e:
             log(f"[SITE MESH]   ⚠️ WARNING: Could not apply site element properties: {e}")
 
         created_elements.append(element)
         log(f"[SITE MESH]   ✅ Created {comp_type} element: {mesh_label}")
+
+    if is_steps and created_elements:
+        try:
+            stair_parent = ifc_run(
+                "root.create_entity",
+                file=ifc_file,
+                ifc_class="IfcStair",
+                name=element_name,
+                predefined_type="USERDEFINED",
+            )
+            stair_parent.ObjectType = str(metadata.get("stepType") or "Stair")
+            stair_parent.ObjectPlacement = ifc_file.createIfcLocalPlacement(
+                None,
+                ifc_file.createIfcAxis2Placement3D(
+                    ifc_file.createIfcCartesianPoint((0.0, 0.0, 0.0)),
+                    ifc_file.createIfcDirection((0.0, 0.0, 1.0)),
+                    ifc_file.createIfcDirection((1.0, 0.0, 0.0)),
+                ),
+            )
+            # Only the stair assembly is contained in the spatial structure; its parts are
+            # aggregated via IfcRelAggregates (IFC forbids both containment and aggregation).
+            assign_to_container(ifc_file, [stair_parent], storey)
+            ifc_file.create_entity(
+                "IfcRelAggregates",
+                GlobalId=ifcopenshell.guid.new(),
+                OwnerHistory=stair_parent.OwnerHistory,
+                RelatingObject=stair_parent,
+                RelatedObjects=created_elements,
+            )
+            add_custom_property_set(ifc_file, stair_parent, "Pset_StairCommon", {
+                "Reference": element_name,
+                "IsExternal": True,
+                "NumberOfRiser": int(metadata.get("numberOfRisers") or 0),
+                "RiserHeight": float(metadata.get("riserHeightMm") or 0) / 1000.0,
+                "TreadLength": float(metadata.get("treadLengthMm") or 0) / 1000.0,
+            })
+            add_custom_property_set(ifc_file, stair_parent, "Pset_InfraGridStair", {
+                "ElementId": element_id,
+                "StepType": str(metadata.get("stepType") or ""),
+                "StandardId": str(metadata.get("standardId") or ""),
+                "TotalRiseM": float(metadata.get("totalRiseM") or 0),
+                "TotalRunM": float(metadata.get("totalRunM") or 0),
+                "StructureVolumeM3": float(metadata.get("structureVolumeM3") or 0),
+                "RailingLengthM": float(metadata.get("railingLengthM") or 0),
+            })
+        except Exception as e:
+            log(f"[SITE MESH]   ⚠️ WARNING: Could not wrap IfcStair parent: {e}")
+            assign_to_container(ifc_file, created_elements, storey)
 
     log(f"[SITE MESH]   ✅ Element created with {len(created_elements)} mesh parts")
     return created_elements
@@ -6662,6 +7412,9 @@ def export_chambers_to_ifc(
     coordinate_mode="absolute",
     progress_callback=None,
     watermain_fittings_data=None,
+    ifc_schema=DEFAULT_IFC_SCHEMA,
+    ducts_data=None,
+    duct_hangers_data=None,
 ):
     """
     Export chambers, pipes, roads, hardstandings, public lights, and light connections to IFC file
@@ -6722,7 +7475,10 @@ def export_chambers_to_ifc(
         if coordinate_mode not in ("absolute", "project"):
             log(f"[EXPORT] ⚠️ Unknown coordinate_mode '{coordinate_mode}', defaulting to 'absolute'")
             coordinate_mode = "absolute"
-        log(f"[EXPORT] Coordinate mode: {coordinate_mode.upper()}")
+        ifc_schema = normalize_ifc_schema(ifc_schema)
+        log(f"[EXPORT] Coordinate mode: {coordinate_mode.upper()}, IFC schema: {ifc_schema}")
+        if ducts_data or duct_hangers_data:
+            log(f"[EXPORT] Note: received {len(ducts_data or [])} legacy ducts and {len(duct_hangers_data or [])} legacy ductHangers (live ducts export via siteMeshElements)")
 
         origin_tuple = get_project_origin_tuple(project_coords)
 
@@ -6731,7 +7487,11 @@ def export_chambers_to_ifc(
             project_name,
             project_coords,
             coordinate_mode=coordinate_mode,
+            ifc_schema=ifc_schema,
         )
+        site_entities = ifc_file.by_type("IfcSite")
+        site = site_entities[0] if site_entities else storey
+        containers = _SpatialContainers(ifc_file, site, storey)
         
         if progress_callback:
             progress_callback("create_file", 0, total_items, "IFC file created")
@@ -6744,7 +7504,7 @@ def export_chambers_to_ifc(
             )
             guarded_add('chamber', chamber, ('name', 'id'), lambda: add_chamber_to_ifc(
                 ifc_file,
-                storey,
+                containers.facility(),
                 context,
                 chamber,
                 project_coords,
@@ -6760,13 +7520,14 @@ def export_chambers_to_ifc(
         pipes_skipped = 0
         straight_count = 0
         bend_count = 0
+        pipes_by_service = {}
         
         if pipes_data:
             for index, pipe in enumerate(pipes_data, start=1):
                 log(f"[EXPORT] Adding pipe {index}/{pipe_count}: {pipe.get('pipeId', 'Pipe')}")
                 result = guarded_add('pipe', pipe, ('pipeId',), lambda: add_pipe_to_ifc(
                     ifc_file,
-                    storey,
+                    containers.facility(),
                     context,
                     pipe,
                     project_coords,
@@ -6775,6 +7536,9 @@ def export_chambers_to_ifc(
                 ))
                 if result:
                     pipes_created += 1
+                    pipes_by_service.setdefault(
+                        service_category_name(pipe.get('utilityType')), []
+                    ).append(result)
                     if pipe.get('isBend', False):
                         bend_count += 1
                     else:
@@ -6791,6 +7555,10 @@ def export_chambers_to_ifc(
             log(f"[EXPORT] Pipes skipped: {pipes_skipped}")
             log(f"[EXPORT] Breakdown: {straight_count} straights, {bend_count} bends")
             log(f"[EXPORT] ═══════════════════\n")
+            try:
+                group_pipes_by_service(ifc_file, pipes_by_service)
+            except Exception as e:
+                log(f"[EXPORT] ⚠️ WARNING: Could not group pipes by service: {e}")
 
         # Export cable trays
         if cable_trays_data:
@@ -6800,7 +7568,7 @@ def export_chambers_to_ifc(
                 )
                 guarded_add('cable tray', tray, ('trayId',), lambda: add_cable_tray_to_ifc(
                     ifc_file,
-                    storey,
+                    containers.facility(),
                     context,
                     tray,
                     project_coords,
@@ -6819,7 +7587,7 @@ def export_chambers_to_ifc(
                 )
                 guarded_add('hanger', hanger, ('hangerId',), lambda: add_hanger_to_ifc(
                     ifc_file,
-                    storey,
+                    containers.facility(),
                     context,
                     hanger,
                     project_coords,
@@ -6838,12 +7606,13 @@ def export_chambers_to_ifc(
                 light_ref = light.get('referenceId') or light.get('id', 'Light')
                 element_type = light.get('type', 'light')
                 type_label = 'sign' if element_type == 'sign' else 'light'
+                light_container = containers.road() if element_type == 'sign' else containers.facility()
                 log(
                     f"[EXPORT] Adding public {type_label} {index}/{public_light_count}: {light_ref}"
                 )
                 result = guarded_add('light', light, ('referenceId', 'id'), lambda: add_public_light_to_ifc(
                     ifc_file,
-                    storey,
+                    light_container,
                     context,
                     light,
                     project_coords,
@@ -6874,7 +7643,7 @@ def export_chambers_to_ifc(
                 )
                 result = guarded_add('light connection', connection, ('connectionId',), lambda: add_light_connection_to_ifc(
                     ifc_file,
-                    storey,
+                    containers.facility(),
                     context,
                     connection,
                     project_coords,
@@ -6904,6 +7673,12 @@ def export_chambers_to_ifc(
                 road_components = road.get("components", [])
                 road_component_count = len(road_components)
                 road_start_item = current_item
+                has_bridge_parts = any(
+                    isinstance(c, dict) and c.get("type") in BRIDGE_COMP_TYPES
+                    for c in road_components
+                )
+                road_container = containers.road()
+                bridge_container = containers.bridge() if has_bridge_parts else None
                 
                 def road_progress_callback(comp_idx, comp_total, comp_message):
                     """Progress callback for individual road components"""
@@ -6923,13 +7698,14 @@ def export_chambers_to_ifc(
                 
                 result = guarded_add('road', road, ('name', 'roadId'), lambda: add_road_to_ifc(
                     ifc_file,
-                    storey,
+                    road_container,
                     context,
                     road,
                     project_coords,
                     coordinate_mode=coordinate_mode,
                     origin_tuple=origin_tuple,
                     progress_callback=road_progress_callback if progress_callback else None,
+                    bridge_container=bridge_container,
                 ))
                 if result:
                     roads_created += 1
@@ -6967,7 +7743,7 @@ def export_chambers_to_ifc(
 
                 result = guarded_add('hardstanding', hardstanding, ('name', 'areaId'), lambda: add_hardstanding_to_ifc(
                     ifc_file,
-                    storey,
+                    containers.road(),
                     context,
                     hardstanding,
                     project_coords,
@@ -7017,7 +7793,7 @@ def export_chambers_to_ifc(
 
                 result = guarded_add('drainage element', element, ('name', 'elementId'), lambda: add_drainage_elements_to_ifc(
                     ifc_file,
-                    storey,
+                    containers.facility(),
                     context,
                     element,
                     project_coords,
@@ -7065,7 +7841,7 @@ def export_chambers_to_ifc(
 
                 result = guarded_add('retaining wall', wall, ('name', 'wallId'), lambda: add_retaining_wall_to_ifc(
                     ifc_file,
-                    storey,
+                    containers.road(),
                     context,
                     wall,
                     project_coords,
@@ -7091,7 +7867,7 @@ def export_chambers_to_ifc(
             log(f"[EXPORT] Retaining wall components created: {retaining_wall_components_created}")
             log(f"[EXPORT] ═══════════════════════════════\n")
 
-        # Export generic site mesh elements (buildings, ducts, cable trays, terrain)
+        # Export generic site mesh elements (buildings, ducts, cable trays, terrain, ground model, culverts, steps)
         site_mesh_created = 0
         site_mesh_components_created = 0
         if site_mesh_elements_data:
@@ -7100,6 +7876,10 @@ def export_chambers_to_ifc(
 
             for index, element in enumerate(site_mesh_elements_data, start=1):
                 site_mesh_start_item = current_item
+                site_mesh_container = containers.for_site_mesh_element(
+                    element.get("elementType"),
+                    element.get("components"),
+                )
 
                 def site_mesh_progress_callback(comp_idx, comp_total, comp_message):
                     if progress_callback:
@@ -7112,7 +7892,7 @@ def export_chambers_to_ifc(
 
                 result = guarded_add('site element', element, ('name', 'elementId'), lambda: add_site_mesh_element_to_ifc(
                     ifc_file,
-                    storey,
+                    site_mesh_container,
                     context,
                     element,
                     project_coords,
@@ -7150,7 +7930,7 @@ def export_chambers_to_ifc(
                     since_id = max_entity_id(ifc_file)
                     element, ports = add_watermain_fitting_to_ifc(
                         ifc_file,
-                        storey,
+                        containers.facility(),
                         context,
                         fitting,
                         project_coords,
@@ -7202,6 +7982,7 @@ def export_chambers_to_ifc(
 
         return {
             "success": True,
+            "ifc_schema": ifc_schema,
             "skipped": skipped,
             "file": output_path,
             "chambers_count": chamber_count,
@@ -7236,7 +8017,7 @@ def export_chambers_to_ifc(
             "error": str(error),
         }
 
-def create_blank_ifc_at_origin(output_path, project_name="InfraGrid3D Project"):
+def create_blank_ifc_at_origin(output_path, project_name="InfraGrid3D Project", ifc_schema=DEFAULT_IFC_SCHEMA):
     """
     Create a blank IFC file at origin (0, 0, 0) with proper georeferencing.
     This is used to establish the coordinate system for the project.
@@ -7266,7 +8047,7 @@ def create_blank_ifc_at_origin(output_path, project_name="InfraGrid3D Project"):
         # - Applies units
         # - Applies georeferencing
         # - Sets up contexts
-        ifc_file, storey, body_context = create_ifc_file(project_name, project_coords)
+        ifc_file, storey, body_context = create_ifc_file(project_name, project_coords, ifc_schema=ifc_schema)
         
         # Write the IFC file
         flush_container_assignments(ifc_file)

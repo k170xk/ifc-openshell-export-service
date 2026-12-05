@@ -27,7 +27,7 @@ add_light_connection_to_ifc = export_ifc_module.add_light_connection_to_ifc
 import export_worker
 
 app = Flask(__name__)
-CORS(app, expose_headers=["X-Export-Id", "X-Export-Skipped-Count", "X-Export-Skipped", "X-Export-Timing"])
+CORS(app, expose_headers=["X-Export-Id", "X-Export-Skipped-Count", "X-Export-Skipped", "X-Export-Timing", "X-Export-Schema"])
 # Large sites (tens of km of roads) post hundreds of MB of JSON, gzip'd to a fraction. No Flask cap.
 app.config["MAX_CONTENT_LENGTH"] = None
 
@@ -82,7 +82,11 @@ def read_json_body():
 @app.route("/health")
 def health():
     # Capability flags let the app pick an upload path the deployed build understands.
-    return jsonify({"status": "healthy", "gzipUpload": True}), 200
+    return jsonify({
+        "status": "healthy",
+        "gzipUpload": True,
+        "ifcSchemas": ["IFC4", "IFC4X3_ADD2"],
+    }), 200
 
 @app.route("/")
 def root():
@@ -184,15 +188,16 @@ def create_blank_ifc():
     try:
         data = request.get_json() or {}
         project_name = data.get("projectName", "InfraGrid3D Project")
+        ifc_schema = data.get("ifcSchema", "IFC4")
         
-        print(f"[API] Creating blank IFC at origin for project: {project_name}")
+        print(f"[API] Creating blank IFC at origin for project: {project_name} (schema={ifc_schema})")
         
         # Create temporary file for IFC output
         temp_fd, temp_path = tempfile.mkstemp(suffix=".ifc")
         os.close(temp_fd)
         
         # Create blank IFC at origin
-        result = create_blank_ifc_at_origin(temp_path, project_name)
+        result = create_blank_ifc_at_origin(temp_path, project_name, ifc_schema=ifc_schema)
         
         if not result.get("success"):
             # Clean up on error
@@ -314,6 +319,7 @@ def export_chambers():
     output_path = None
     gz_path = None
     export_id = request.headers.get("X-Export-Id") or str(uuid.uuid4())
+    ifc_schema_override = request.headers.get("X-IFC-Schema") or request.args.get("ifcSchema")
     started = time.time()
     try:
         update_progress(export_id, {
@@ -363,7 +369,7 @@ def export_chambers():
             parent_conn, child_conn = export_mp.Pipe(duplex=False)
             proc = export_mp.Process(
                 target=export_worker.run_export,
-                args=(input_path, output_path, child_conn),
+                args=(input_path, output_path, child_conn, ifc_schema_override),
                 daemon=True,
             )
             proc.start()
@@ -432,6 +438,8 @@ def export_chambers():
         skipped = result.get("skipped") or []
         response.headers["X-Export-Id"] = export_id
         response.headers["X-Export-Timing"] = timing
+        if result.get("ifc_schema"):
+            response.headers["X-Export-Schema"] = str(result.get("ifc_schema"))
         response.headers["X-Export-Skipped-Count"] = str(len(skipped))
         if skipped:
             listed = []

@@ -36,7 +36,7 @@ def _read_payload(input_path):
         return json.load(fh)
 
 
-def run_export(input_path, output_path, conn):
+def run_export(input_path, output_path, conn, ifc_schema_override=None):
     """Child-process entry point. Sends ("progress", ...) tuples then one ("result", dict)."""
 
     def send(message):
@@ -56,6 +56,8 @@ def run_export(input_path, output_path, conn):
         def progress_callback(step, current, total, message):
             send(("progress", step, current, total, message))
 
+        ifc_schema = data.get("ifcSchema") or ifc_schema_override or "IFC4"
+
         result = export_module.export_chambers_to_ifc(
             data.get("chambers", []),
             output_path,
@@ -73,6 +75,9 @@ def run_export(input_path, output_path, conn):
             coordinate_mode=data.get("coordinateMode", "absolute"),
             progress_callback=progress_callback,
             watermain_fittings_data=data.get("watermainFittings", []),
+            ifc_schema=ifc_schema,
+            ducts_data=data.get("ducts", []),
+            duct_hangers_data=data.get("ductHangers", []),
         )
         del data
 

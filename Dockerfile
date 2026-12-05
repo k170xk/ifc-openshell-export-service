@@ -16,7 +16,7 @@ RUN pip install --no-cache-dir \
     flask \
     flask-cors \
     numpy \
-    ifcopenshell \
+    "ifcopenshell>=0.8.0" \
     gunicorn
 
 # Create the API server script
